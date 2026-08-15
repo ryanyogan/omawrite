@@ -182,6 +182,8 @@ private slots:
         QObject *openButton = window->findChild<QObject *>(QStringLiteral("openButton"));
         QVERIFY(saveButton);
         QVERIFY(openButton);
+        QVERIFY(window->findChild<QObject *>(QStringLiteral("vimButton")));
+        QVERIFY(window->findChild<QObject *>(QStringLiteral("vimModeLabel")));
 
         QSignalSpy saveDialogSpy(&backend, &Backend::saveDialogRequested);
         QVERIFY(QMetaObject::invokeMethod(saveButton, "clicked"));
@@ -216,6 +218,226 @@ private slots:
         backend.setTextScale(9.0 / 12.0);
         QCOMPARE(window->property("editorFontPixelSize").toInt(), 15);
         QCOMPARE(editor->property("font").value<QFont>().pixelSize(), 15);
+    }
+
+    void persistsVimMode() {
+        {
+            Backend backend;
+            QVERIFY(!backend.vimMode());
+            backend.setVimMode(true);
+        }
+        Backend nextWindow;
+        QVERIFY(nextWindow.vimMode());
+        nextWindow.setVimMode(false);
+    }
+
+    void vimEditsText() {
+        const QString enginePath = QFINDTESTDATA("../src/VimEngine.js");
+        QVERIFY(!enginePath.isEmpty());
+
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        const QByteArray harness = R"QML(
+            import QtQuick
+            import "VimEngine.js" as Vim
+
+            TextEdit {
+                id: edit
+                textFormat: TextEdit.PlainText
+
+                property string clip: ""
+                property var winStub: ({
+                    vimYank: function(text) { edit.clip = text; },
+                    vimClipboardText: function() { return edit.clip; },
+                    openVimCommand: function() {},
+                    openVimSearch: function() {},
+                    moveSearch: function() {}
+                })
+
+                QtObject {
+                    id: vimState
+                    objectName: "vimState"
+                    property string mode: "normal"
+                    property string pending: ""
+                    property string countText: ""
+                    property string opCountText: ""
+                    property string op: ""
+                    property string prefix: ""
+                    property string awaitingChar: ""
+                    property string lastFindCmd: ""
+                    property string lastFindChar: ""
+                    property int anchor: 0
+                    property int visualPos: 0
+                    property int insertStart: 0
+                    property real goalX: -1
+                    property bool replaying: false
+                    property var keyLog: []
+                    property var pendingChangeKeys: null
+                    property var lastChange: null
+                }
+
+                function load(content, position) {
+                    edit.text = content;
+                    edit.cursorPosition = position;
+                    edit.clip = "";
+                    vimState.mode = "normal";
+                    vimState.countText = "";
+                    vimState.opCountText = "";
+                    vimState.op = "";
+                    vimState.prefix = "";
+                    vimState.awaitingChar = "";
+                    vimState.goalX = -1;
+                    vimState.lastChange = null;
+                }
+
+                function feed(keys) {
+                    for (var i = 0; i < keys.length; i++)
+                        Vim.handleKey(vimState, edit, winStub,
+                                      { key: 0, text: keys[i], modifiers: 0 });
+                }
+
+                function esc() {
+                    Vim.handleKey(vimState, edit, winStub,
+                                  { key: Qt.Key_Escape, text: "", modifiers: 0 });
+                }
+
+                function type(content) {
+                    var at = edit.cursorPosition;
+                    edit.insert(at, content);
+                    edit.cursorPosition = at + content.length;
+                }
+            }
+        )QML";
+        const QUrl harnessUrl = QUrl::fromLocalFile(
+            QFileInfo(enginePath).absolutePath() + QStringLiteral("/VimHarness.qml"));
+        component.setData(harness, harnessUrl);
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> editor(component.create());
+        QVERIFY2(editor, qPrintable(component.errorString()));
+        QObject *state = editor->findChild<QObject *>(QStringLiteral("vimState"));
+        QVERIFY(state);
+
+        auto load = [&](const QString &content, int position) {
+            QMetaObject::invokeMethod(editor.data(), "load",
+                                      Q_ARG(QVariant, content), Q_ARG(QVariant, position));
+        };
+        auto feed = [&](const QString &keys) {
+            QMetaObject::invokeMethod(editor.data(), "feed", Q_ARG(QVariant, keys));
+        };
+        auto esc = [&] { QMetaObject::invokeMethod(editor.data(), "esc"); };
+        auto type = [&](const QString &content) {
+            QMetaObject::invokeMethod(editor.data(), "type", Q_ARG(QVariant, content));
+        };
+        auto text = [&] { return editor->property("text").toString(); };
+        auto cursor = [&] { return editor->property("cursorPosition").toInt(); };
+        auto mode = [&] { return state->property("mode").toString(); };
+
+        // Word, line, and file motions.
+        load(QStringLiteral("alpha beta gamma"), 0);
+        feed(QStringLiteral("w"));
+        QCOMPARE(cursor(), 6);
+        feed(QStringLiteral("e"));
+        QCOMPARE(cursor(), 9);
+        feed(QStringLiteral("$"));
+        QCOMPARE(cursor(), 15);
+        feed(QStringLiteral("0"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("2w"));
+        QCOMPARE(cursor(), 11);
+
+        load(QStringLiteral("one\ntwo\nthree"), 5);
+        feed(QStringLiteral("gg"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("G"));
+        QCOMPARE(cursor(), 8);
+
+        // Operators: dw is exclusive, dd linewise, x takes counts.
+        load(QStringLiteral("alpha beta"), 0);
+        feed(QStringLiteral("dw"));
+        QCOMPARE(text(), QStringLiteral("beta"));
+
+        load(QStringLiteral("one\ntwo\nthree"), 0);
+        feed(QStringLiteral("dd"));
+        QCOMPARE(text(), QStringLiteral("two\nthree"));
+        feed(QStringLiteral("p"));
+        QCOMPARE(text(), QStringLiteral("two\none\nthree"));
+
+        load(QStringLiteral("abcdef"), 0);
+        feed(QStringLiteral("3x"));
+        QCOMPARE(text(), QStringLiteral("def"));
+
+        load(QStringLiteral("one\ntwo"), 4);
+        feed(QStringLiteral("yyP"));
+        QCOMPARE(text(), QStringLiteral("one\ntwo\ntwo"));
+
+        // cw behaves like ce; the insert session repeats with `.`.
+        load(QStringLiteral("alpha beta"), 0);
+        feed(QStringLiteral("cw"));
+        QCOMPARE(mode(), QStringLiteral("insert"));
+        QCOMPARE(text(), QStringLiteral(" beta"));
+        type(QStringLiteral("delta"));
+        esc();
+        QCOMPARE(text(), QStringLiteral("delta beta"));
+        QCOMPARE(mode(), QStringLiteral("normal"));
+        feed(QStringLiteral("w."));
+        QCOMPARE(text(), QStringLiteral("delta delta"));
+
+        // Dot repeats operator changes too.
+        load(QStringLiteral("aa bb cc"), 0);
+        feed(QStringLiteral("dw"));
+        feed(QStringLiteral("."));
+        QCOMPARE(text(), QStringLiteral("cc"));
+
+        // Character finds.
+        load(QStringLiteral("find the x here"), 0);
+        feed(QStringLiteral("fx"));
+        QCOMPARE(cursor(), 9);
+        feed(QStringLiteral("0dtx"));
+        QCOMPARE(text(), QStringLiteral("x here"));
+
+        // Join, case toggle, and replace.
+        load(QStringLiteral("one\ntwo"), 0);
+        feed(QStringLiteral("J"));
+        QCOMPARE(text(), QStringLiteral("one two"));
+
+        load(QStringLiteral("abc"), 0);
+        feed(QStringLiteral("~"));
+        QCOMPARE(text(), QStringLiteral("Abc"));
+
+        load(QStringLiteral("abc"), 0);
+        feed(QStringLiteral("rz"));
+        QCOMPARE(text(), QStringLiteral("zbc"));
+
+        // Visual mode yanks through the register.
+        load(QStringLiteral("alpha beta"), 0);
+        feed(QStringLiteral("vey"));
+        QCOMPARE(editor->property("clip").toString(), QStringLiteral("alpha"));
+        QCOMPARE(mode(), QStringLiteral("normal"));
+
+        // Text objects.
+        load(QStringLiteral("say \"hello there\" now"), 6);
+        feed(QStringLiteral("di\""));
+        QCOMPARE(text(), QStringLiteral("say \"\" now"));
+
+        load(QStringLiteral("para one\nstill one\n\npara two"), 0);
+        feed(QStringLiteral("dip"));
+        QCOMPARE(text(), QStringLiteral("\npara two"));
+
+        // Insert entries: o opens below, A appends at line end.
+        load(QStringLiteral("one\ntwo"), 0);
+        feed(QStringLiteral("o"));
+        QCOMPARE(mode(), QStringLiteral("insert"));
+        QCOMPARE(text(), QStringLiteral("one\n\ntwo"));
+        QCOMPARE(cursor(), 4);
+        esc();
+        feed(QStringLiteral("ggA"));
+        QCOMPARE(cursor(), 3);
+        esc();
+
+        // Normal mode never types plain keys into the document.
+        load(QStringLiteral("quiet"), 0);
+        feed(QStringLiteral("zQ%"));
+        QCOMPARE(text(), QStringLiteral("quiet"));
     }
 
     void remembersLastSaveDirectory() {
