@@ -209,14 +209,33 @@ function lastLineStart(text) {
 }
 
 // Motions that only make sense against the laid-out text move by display
-// line, the community-standard adaptation for soft-wrapped prose.
+// line, the community-standard adaptation for soft-wrapped prose. The
+// document's line spacing leaves leading between lines where positionAt
+// resolves columns poorly, so scan for the neighboring line and then read
+// the column at that line's vertical center. Stopping when no new line is
+// found keeps the cursor put at the edges of the document.
 function displayLinePosition(editor, fromPosition, direction, count, goalX) {
-    var rect = editor.positionToRectangle(fromPosition);
-    var x = goalX >= 0 ? goalX : rect.x;
-    var y = rect.y + (direction > 0
-        ? rect.height * count + 1
-        : -(rect.height * (count - 1)) - 1);
-    return { position: editor.positionAt(x, Math.max(0, y)), goalX: x };
+    var x = goalX >= 0 ? goalX : editor.positionToRectangle(fromPosition).x;
+    var position = fromPosition;
+    for (var i = 0; i < count; i++) {
+        var rect = editor.positionToRectangle(position);
+        var step = Math.max(2, rect.height / 2);
+        var found = -1;
+        for (var probe = step; probe <= rect.height * 4; probe += step) {
+            var y = direction > 0 ? rect.y + rect.height + probe : rect.y - probe;
+            if (y < 0)
+                break;
+            var lineRect = editor.positionToRectangle(editor.positionAt(x, y));
+            if (lineRect.y !== rect.y) {
+                found = editor.positionAt(x, lineRect.y + lineRect.height / 2);
+                break;
+            }
+        }
+        if (found < 0)
+            break;
+        position = found;
+    }
+    return { position: position, goalX: x };
 }
 
 function resetPending(vim) {

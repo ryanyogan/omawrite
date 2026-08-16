@@ -332,6 +332,46 @@ private slots:
         auto cursor = [&] { return editor->property("cursorPosition").toInt(); };
         auto mode = [&] { return state->property("mode").toString(); };
 
+        // h and l stay on the line; the cursor never crosses a newline.
+        load(QStringLiteral("abc\ndef"), 1);
+        feed(QStringLiteral("l"));
+        QCOMPARE(cursor(), 2);
+        feed(QStringLiteral("l"));
+        QCOMPARE(cursor(), 2);
+        feed(QStringLiteral("h"));
+        QCOMPARE(cursor(), 1);
+        feed(QStringLiteral("h"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("h"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("2l"));
+        QCOMPARE(cursor(), 2);
+
+        // j and k move between lines and remember the goal column.
+        load(QStringLiteral("abcdef\nab\nabcdef"), 4);
+        feed(QStringLiteral("j"));
+        QCOMPARE(cursor(), 8);
+        feed(QStringLiteral("j"));
+        QCOMPARE(cursor(), 14);
+        feed(QStringLiteral("k"));
+        QCOMPARE(cursor(), 8);
+        feed(QStringLiteral("k"));
+        QCOMPARE(cursor(), 4);
+        feed(QStringLiteral("j"));
+        QCOMPARE(cursor(), 8);
+        feed(QStringLiteral("h"));
+        QCOMPARE(cursor(), 7);
+        feed(QStringLiteral("j"));
+        QCOMPARE(cursor(), 10);
+        feed(QStringLiteral("2k"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("k"));
+        QCOMPARE(cursor(), 0);
+        feed(QStringLiteral("2j"));
+        QCOMPARE(cursor(), 10);
+        feed(QStringLiteral("j"));
+        QCOMPARE(cursor(), 10);
+
         // Word, line, and file motions.
         load(QStringLiteral("alpha beta gamma"), 0);
         feed(QStringLiteral("w"));
