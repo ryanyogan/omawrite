@@ -1,0 +1,52 @@
+# Maintainer: Ryan Yogan <ryanyogan@gmail.com>
+# Side-by-side test build of the vim-mode fork. Installs as omawrite-vim
+# with its own binary, desktop entry, icon, settings, and recovery state,
+# so it never touches the stock omawrite package.
+
+pkgname=omawrite-vim
+pkgver=0.5.0.vim.r49.1718298
+pkgrel=1
+pkgdesc='Omawrite with a vim mode, installable alongside stock omawrite'
+arch=('x86_64')
+url='https://github.com/omacom-io/omawrite'
+license=('MIT')
+install='omawrite-vim.install'
+depends=('qt6-base' 'qt6-declarative' 'xdg-desktop-portal')
+makedepends=('gcc' 'make' 'qt6-base' 'qt6-declarative' 'git')
+source=()
+sha256sums=()
+
+pkgver() {
+  printf '0.5.0.vim.r%s.%s' \
+    "$(git -C "$startdir/.." rev-list --count HEAD)" \
+    "$(git -C "$startdir/.." rev-parse --short HEAD)"
+}
+
+prepare() {
+  # Build from the committed tree, and rebrand the application identity so
+  # settings, recovery snapshots, and the Wayland app id stay separate from
+  # a stock omawrite install.
+  rm -rf "$srcdir/omawrite"
+  git -C "$startdir/.." archive --prefix=omawrite/ HEAD | bsdtar -xf - -C "$srcdir"
+  sed -i 's/QStringLiteral("omawrite")/QStringLiteral("omawrite-vim")/g' \
+    "$srcdir/omawrite/src/main.cpp"
+}
+
+build() {
+  cd "$srcdir/omawrite"
+  mkdir -p build
+  cd build
+  qmake6 ../omawrite.pro
+  make -j"$(nproc)"
+}
+
+package() {
+  cd "$srcdir/omawrite"
+  /usr/bin/install -Dm755 build/omawrite "$pkgdir/usr/bin/omawrite-vim"
+  /usr/bin/install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  /usr/bin/install -Dm644 fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+  /usr/bin/install -Dm644 "$startdir/omawrite-vim.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/omawrite-vim.svg"
+  /usr/bin/install -Dm644 "$startdir/omawrite-vim.desktop" \
+    "$pkgdir/usr/share/applications/omawrite-vim.desktop"
+}
