@@ -227,8 +227,9 @@ private slots:
             backend.setVimMode(true);
         }
         Backend nextWindow;
-        QVERIFY(nextWindow.vimMode());
+        const bool remembered = nextWindow.vimMode();
         nextWindow.setVimMode(false);
+        QVERIFY(remembered);
     }
 
     void vimEditsText() {
@@ -249,6 +250,12 @@ private slots:
                 property var winStub: ({
                     vimYank: function(text) { edit.clip = text; },
                     vimClipboardText: function() { return edit.clip; },
+                    vimReplace: function(start, end, replacement) {
+                        if (end > start)
+                            edit.remove(start, end);
+                        if (replacement.length > 0)
+                            edit.insert(start, replacement);
+                    },
                     openVimCommand: function() {},
                     openVimSearch: function() {},
                     moveSearch: function() {}
@@ -478,6 +485,96 @@ private slots:
         load(QStringLiteral("quiet"), 0);
         feed(QStringLiteral("zQ%"));
         QCOMPARE(text(), QStringLiteral("quiet"));
+
+        // dw on a line's last word stops at the line end.
+        load(QStringLiteral("ab\ncd"), 0);
+        feed(QStringLiteral("dw"));
+        QCOMPARE(text(), QStringLiteral("\ncd"));
+
+        // Deleting the last line takes its newline along, so a trailing
+        // empty line can be deleted too.
+        load(QStringLiteral("one\ntwo"), 4);
+        feed(QStringLiteral("dd"));
+        QCOMPARE(text(), QStringLiteral("one"));
+        load(QStringLiteral("one\n"), 4);
+        feed(QStringLiteral("dd"));
+        QCOMPARE(text(), QStringLiteral("one"));
+
+        // Line operators fail at the buffer edges instead of eating a line.
+        load(QStringLiteral("one\ntwo"), 4);
+        feed(QStringLiteral("dj"));
+        QCOMPARE(text(), QStringLiteral("one\ntwo"));
+        feed(QStringLiteral("gg"));
+        feed(QStringLiteral("dk"));
+        QCOMPARE(text(), QStringLiteral("one\ntwo"));
+
+        // A failed change motion keeps the register and stays in normal mode.
+        editor->setProperty("clip", QStringLiteral("keep"));
+        editor->setProperty("text", QStringLiteral("ab"));
+        editor->setProperty("cursorPosition", 0);
+        feed(QStringLiteral("ch"));
+        QCOMPARE(text(), QStringLiteral("ab"));
+        QCOMPARE(mode(), QStringLiteral("normal"));
+        QCOMPARE(editor->property("clip").toString(), QStringLiteral("keep"));
+
+        // ge takes the cursor character, being an inclusive motion.
+        load(QStringLiteral("alpha beta"), 6);
+        feed(QStringLiteral("dge"));
+        QCOMPARE(text(), QStringLiteral("alpheta"));
+
+        // A fresh t does not skip an adjacent target; only ; repeats do.
+        load(QStringLiteral("axbx"), 0);
+        feed(QStringLiteral("tx"));
+        QCOMPARE(cursor(), 0);
+
+        // Text objects work from visual mode.
+        load(QStringLiteral("hello world"), 1);
+        feed(QStringLiteral("viwd"));
+        QCOMPARE(text(), QStringLiteral(" world"));
+
+        // Astral characters move and delete whole, never split.
+        load(QStringLiteral("a\U0001F600b"), 1);
+        feed(QStringLiteral("x"));
+        QCOMPARE(text(), QStringLiteral("ab"));
+        load(QStringLiteral("a\U0001F600b"), 0);
+        feed(QStringLiteral("ll"));
+        QCOMPARE(cursor(), 3);
+
+        // Oversized counts finish immediately at the buffer edge.
+        load(QStringLiteral("aa bb"), 0);
+        feed(QStringLiteral("999999999w"));
+        QCOMPARE(cursor(), 4);
+
+        // Joining after trailing whitespace adds no second space.
+        load(QStringLiteral("one \ntwo"), 0);
+        feed(QStringLiteral("J"));
+        QCOMPARE(text(), QStringLiteral("one two"));
+
+        // r with Enter breaks the line.
+        load(QStringLiteral("abc"), 1);
+        feed(QStringLiteral("r\r"));
+        QCOMPARE(text(), QStringLiteral("a\nc"));
+        QCOMPARE(cursor(), 2);
+    }
+
+    void groupsVimReplaceIntoOneUndo() {
+        Backend backend;
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(
+                              "import QtQuick\nTextEdit { textFormat: TextEdit.PlainText }"),
+                          QUrl());
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> editor(component.create());
+        QVERIFY(editor);
+        backend.attachDocument(editor->property("textDocument").value<QObject *>());
+
+        editor->setProperty("text", QStringLiteral("abc"));
+        backend.replaceRange(0, 1, QStringLiteral("z"));
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("zbc"));
+
+        QMetaObject::invokeMethod(editor.data(), "undo");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("abc"));
     }
 
     void remembersLastSaveDirectory() {

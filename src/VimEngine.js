@@ -15,6 +15,26 @@ function charClass(character) {
     return wordCharacters.test(character) ? 1 : 2;
 }
 
+// Characters outside the basic plane occupy two UTF-16 units; single-column
+// steps have to jump both so emoji never get cut in half.
+function stepForward(text, position, count) {
+    var i = position;
+    while (count-- > 0 && i < text.length) {
+        var code = text.charCodeAt(i);
+        i += (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) ? 2 : 1;
+    }
+    return i;
+}
+
+function stepBackward(text, position, count) {
+    var i = position;
+    while (count-- > 0 && i > 0) {
+        var code = text.charCodeAt(i - 1);
+        i -= (code >= 0xDC00 && code <= 0xDFFF && i >= 2) ? 2 : 1;
+    }
+    return i;
+}
+
 function lineStartAt(text, position) {
     if (position <= 0)
         return 0;
@@ -44,7 +64,9 @@ function clampToLine(text, position) {
     position = Math.max(0, Math.min(text.length, position));
     var start = lineStartAt(text, position);
     var end = lineEndAt(text, position);
-    return (position >= end && end > start) ? end - 1 : position;
+    return (position >= end && end > start)
+        ? Math.max(start, stepBackward(text, end, 1))
+        : position;
 }
 
 function nextWordStart(text, position, big) {
@@ -169,17 +191,18 @@ function sentenceBackward(text, position) {
     return Math.max(0, from);
 }
 
-function findInLine(text, position, command, character, count) {
+function findInLine(text, position, command, character, count, repeated) {
     var start = lineStartAt(text, position);
     var end = lineEndAt(text, position);
     var forward = command === "f" || command === "t";
     var i = position;
     for (var n = 0; n < count; n++) {
-        // t/T stop short of the target, so skip an adjacent match first.
         var probe = forward ? i + 1 : i - 1;
-        if (command === "t" && text[probe] === character)
+        // A repeated t/T would land where the cursor already is, so it skips
+        // an adjacent match; a fresh press does not.
+        if (repeated && command === "t" && text[probe] === character)
             probe = i + 2;
-        else if (command === "T" && text[probe] === character)
+        else if (repeated && command === "T" && text[probe] === character)
             probe = i - 2;
         i = forward ? text.indexOf(character, probe)
                     : text.lastIndexOf(character, probe);
@@ -293,6 +316,7 @@ function enterVisual(vim, editor, linewise) {
     vim.anchor = editor.cursorPosition;
     vim.visualPos = editor.cursorPosition;
     updateVisualSelection(vim, editor);
+    resetPending(vim);
 }
 
 // The visual selection always includes the character under the cursor.
@@ -337,8 +361,10 @@ function pasteRegister(vim, editor, win, before, count) {
     var payload = win.vimClipboardText();
     if (payload === "")
         return;
+    payload = payload.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     var linewise = payload[payload.length - 1] === "\n";
-    payload = payload.repeat(count);
+    payload = payload.repeat(Math.min(count,
+        Math.max(1, Math.floor(1000000 / payload.length))));
     var text = editor.text;
     var position = editor.cursorPosition;
     if (linewise) {
@@ -354,39 +380,44 @@ function pasteRegister(vim, editor, win, before, count) {
         var insertAt = before ? position
                               : Math.min(position + 1, lineEndAt(text, position));
         editor.insert(insertAt, payload);
-        editor.cursorPosition = clampToLine(editor.text, insertAt + payload.length - 1);
+        editor.cursorPosition = payload.indexOf("\n") !== -1
+            ? insertAt
+            : clampToLine(editor.text, insertAt + payload.length - 1);
     }
     recordChange(vim);
 }
 
-function replaceCharacters(vim, editor, character, count) {
+function replaceCharacters(vim, editor, win, character, count) {
+    if (character === "\r")
+        character = "\n";
     var text = editor.text;
     var position = editor.cursorPosition;
-    if (position + count > lineEndAt(text, position))
+    var end = stepForward(text, position, count);
+    if (end > lineEndAt(text, position))
         return;
-    editor.remove(position, position + count);
-    editor.insert(position, character.repeat(count));
-    editor.cursorPosition = position + count - 1;
+    win.vimReplace(position, end, character.repeat(count));
+    editor.cursorPosition = character === "\n"
+        ? position + count
+        : clampToLine(editor.text, position + count - 1);
     recordChange(vim);
 }
 
-function toggleCase(vim, editor, count) {
+function toggleCase(vim, editor, win, count) {
     var text = editor.text;
     var position = editor.cursorPosition;
-    var end = Math.min(position + count, lineEndAt(text, position));
+    var end = Math.min(stepForward(text, position, count), lineEndAt(text, position));
     if (end <= position)
         return;
     var flipped = text.slice(position, end).replace(/./g, function(character) {
         var lower = character.toLowerCase();
         return character === lower ? character.toUpperCase() : lower;
     });
-    editor.remove(position, end);
-    editor.insert(position, flipped);
+    win.vimReplace(position, end, flipped);
     editor.cursorPosition = clampToLine(editor.text, end);
     recordChange(vim);
 }
 
-function joinLines(vim, editor, count) {
+function joinLines(vim, editor, win, count) {
     for (var joins = Math.max(1, count - 1); joins > 0; joins--) {
         var text = editor.text;
         var position = editor.cursorPosition;
@@ -397,11 +428,10 @@ function joinLines(vim, editor, count) {
         while (next < text.length && (text[next] === " " || text[next] === "\t"))
             next++;
         var spaced = end > lineStartAt(text, position)
-            && next < text.length && text[next] !== "\n";
-        editor.remove(end, next);
-        if (spaced)
-            editor.insert(end, " ");
-        editor.cursorPosition = end;
+            && next < text.length && text[next] !== "\n"
+            && text[end - 1] !== " " && text[end - 1] !== "\t";
+        win.vimReplace(end, next, spaced ? " " : "");
+        editor.cursorPosition = clampToLine(editor.text, end);
     }
     recordChange(vim);
 }
@@ -421,27 +451,32 @@ function applyOperator(vim, editor, win, start, end, linewise) {
         start = end;
         end = swap;
     }
-    if (end <= start && op !== "c") {
+    // Deleting the last line takes the newline before it, which also lets a
+    // trailing empty line be deleted even though its own range is empty.
+    var atEof = linewise && op === "d" && end === text.length && start > 0;
+    if (end <= start && op !== "c" && !atEof) {
         resetPending(vim);
         return;
     }
     var payload = text.slice(start, end);
     if (linewise && payload[payload.length - 1] !== "\n")
         payload += "\n";
-    win.vimYank(payload);
+    if (end > start || linewise)
+        win.vimYank(payload);
 
     if (op === "y") {
         editor.cursorPosition = clampToLine(text, linewise ? editor.cursorPosition : start);
     } else if (op === "d") {
-        editor.remove(start, end);
+        editor.remove(atEof ? start - 1 : start, end);
         var remaining = editor.text;
         var landing = clampToLine(remaining, Math.min(start, remaining.length));
         editor.cursorPosition = linewise ? firstNonBlankAt(remaining, landing) : landing;
         recordChange(vim);
     } else if (op === "c") {
-        editor.remove(start, end);
-        if (linewise && text[end - 1] === "\n")
-            editor.insert(start, "\n");
+        if (linewise && end > start && text[end - 1] === "\n")
+            win.vimReplace(start, end, "\n");
+        else if (end > start)
+            editor.remove(start, end);
         editor.cursorPosition = start;
         enterInsert(vim, editor);
         return;
@@ -455,12 +490,15 @@ function motionTarget(vim, editor, ch, count, argument) {
     var text = editor.text;
     var position = vim.mode === "normal" ? editor.cursorPosition : vim.visualPos;
     var target;
+    var stepped;
     switch (ch) {
     case "h":
-        return { pos: Math.max(lineStartAt(text, position), position - count) };
+        return { pos: Math.max(lineStartAt(text, position),
+                               stepBackward(text, position, count)) };
     case "l":
     case " ":
-        return { pos: Math.min(lineEndAt(text, position), position + count) };
+        return { pos: Math.min(lineEndAt(text, position),
+                               stepForward(text, position, count)) };
     case "0":
         return { pos: lineStartAt(text, position) };
     case "^":
@@ -473,40 +511,68 @@ function motionTarget(vim, editor, ch, count, argument) {
     case "w":
     case "W":
         target = position;
-        for (var w = 0; w < count; w++)
-            target = nextWordStart(text, target, ch === "W");
+        for (var w = 0; w < count; w++) {
+            stepped = nextWordStart(text, target, ch === "W");
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case "b":
     case "B":
         target = position;
-        for (var b = 0; b < count; b++)
-            target = prevWordStart(text, target, ch === "B");
+        for (var b = 0; b < count; b++) {
+            stepped = prevWordStart(text, target, ch === "B");
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case "e":
     case "E":
         target = position;
-        for (var e = 0; e < count; e++)
-            target = wordEndForward(text, target, ch === "E");
+        for (var e = 0; e < count; e++) {
+            stepped = wordEndForward(text, target, ch === "E");
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target, inclusive: true };
     case "}":
         target = position;
-        for (var pf = 0; pf < count; pf++)
-            target = paragraphForward(text, target);
+        for (var pf = 0; pf < count; pf++) {
+            stepped = paragraphForward(text, target);
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case "{":
         target = position;
-        for (var pb = 0; pb < count; pb++)
-            target = paragraphBackward(text, target);
+        for (var pb = 0; pb < count; pb++) {
+            stepped = paragraphBackward(text, target);
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case ")":
         target = position;
-        for (var sf = 0; sf < count; sf++)
-            target = sentenceForward(text, target);
+        for (var sf = 0; sf < count; sf++) {
+            stepped = sentenceForward(text, target);
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case "(":
         target = position;
-        for (var sb = 0; sb < count; sb++)
-            target = sentenceBackward(text, target);
+        for (var sb = 0; sb < count; sb++) {
+            stepped = sentenceBackward(text, target);
+            if (stepped === target)
+                break;
+            target = stepped;
+        }
         return { pos: target };
     case "G":
         return { pos: hasCount(vim) ? positionOfLine(text, count)
@@ -516,12 +582,14 @@ function motionTarget(vim, editor, ch, count, argument) {
         target = position;
         for (var down = 0; down < count && lineEndAt(text, target) < text.length; down++)
             target = lineEndAt(text, target) + 1;
+        if (lineStartAt(text, target) === lineStartAt(text, position))
+            return null;
         return { pos: firstNonBlankAt(text, target), linewise: true };
     case "f":
     case "F":
     case "t":
     case "T":
-        target = findInLine(text, position, ch, argument, count);
+        target = findInLine(text, position, ch, argument, count, false);
         if (target === -1)
             return null;
         vim.lastFindCmd = ch;
@@ -534,7 +602,7 @@ function motionTarget(vim, editor, ch, count, argument) {
         var command = vim.lastFindCmd;
         if (ch === ",")
             command = { f: "F", F: "f", t: "T", T: "t" }[command];
-        target = findInLine(text, position, command, vim.lastFindChar, count);
+        target = findInLine(text, position, command, vim.lastFindChar, count, true);
         if (target === -1)
             return null;
         return { pos: target, inclusive: command === "f" || command === "t" };
@@ -556,7 +624,8 @@ function operateWithMotion(vim, editor, win, ch, count, argument) {
     if (vim.op === "c" && (ch === "w" || ch === "W") && charClass(text[position]) !== 0)
         ch = ch === "w" ? "e" : "E";
     var motion = motionTarget(vim, editor, ch, count, argument);
-    if (!motion) {
+    if (!motion || (!motion.linewise && motion.pos === position)) {
+        // A motion that cannot move fails the whole operation.
         resetPending(vim);
         return;
     }
@@ -574,9 +643,11 @@ function operateWithMotion(vim, editor, win, ch, count, argument) {
                    && end > lineEndAt(text, start)) {
             // An exclusive motion ending in column 1 stops at the end of the
             // previous line; from at or before the first word it turns
-            // linewise (:h exclusive-linewise).
+            // linewise (:h exclusive-linewise). Word motions are exempt: dw
+            // on the last word of a line only deletes to the line's end.
             end--;
-            linewise = start <= firstNonBlankAt(text, start);
+            linewise = ch !== "w" && ch !== "W"
+                && start <= firstNonBlankAt(text, start);
         }
     } else {
         start = motion.pos;
@@ -705,12 +776,12 @@ function visualPaste(vim, editor, win) {
     resetPending(vim);
     if (payload === "")
         return;
+    payload = payload.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (!linewise && payload[payload.length - 1] === "\n")
         payload = payload.slice(0, -1);
-    editor.remove(start, end);
-    if (linewise && payload[payload.length - 1] !== "\n" && start < editor.text.length)
+    if (linewise && payload[payload.length - 1] !== "\n" && end < editor.text.length)
         payload += "\n";
-    editor.insert(start, payload);
+    win.vimReplace(start, end, payload);
     editor.cursorPosition = clampToLine(editor.text, start + payload.length - 1);
 }
 
@@ -752,6 +823,9 @@ function handleKey(vim, editor, win, event) {
     if (vim.mode === "insert")
         return false;
     if (event.modifiers & Qt.ControlModifier) {
+        // Any control chord aborts a pending operator or count, like vim.
+        if (event.key !== Qt.Key_Control)
+            resetPending(vim);
         if (event.key === Qt.Key_R) {
             editor.redo();
             editor.cursorPosition = clampToLine(editor.text, editor.cursorPosition);
@@ -770,8 +844,23 @@ function handleKey(vim, editor, win, event) {
         ch = "h";
     else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
         ch = "\r";
-    if (!ch)
+    else if (event.key === Qt.Key_Left)
+        ch = "h";
+    else if (event.key === Qt.Key_Right)
+        ch = "l";
+    else if (event.key === Qt.Key_Up)
+        ch = "k";
+    else if (event.key === Qt.Key_Down)
+        ch = "j";
+    if (!ch) {
+        // Unmapped non-modifier keys abort pending state; bare modifier
+        // presses mid-chord must not.
+        if (event.key !== Qt.Key_Shift && event.key !== Qt.Key_Alt
+                && event.key !== Qt.Key_Meta && event.key !== Qt.Key_AltGr
+                && event.key !== Qt.Key_CapsLock)
+            resetPending(vim);
         return false;
+    }
     return normalKey(vim, editor, win, ch);
 }
 
@@ -796,7 +885,7 @@ function dispatch(vim, editor, win, ch) {
         var awaited = vim.awaitingChar;
         vim.awaitingChar = "";
         if (awaited === "r") {
-            replaceCharacters(vim, editor, ch, count);
+            replaceCharacters(vim, editor, win, ch, count);
             resetPending(vim);
         } else if (vim.op !== "") {
             operateWithMotion(vim, editor, win, awaited, count, ch);
@@ -812,14 +901,28 @@ function dispatch(vim, editor, win, ch) {
     if (vim.prefix === "i" || vim.prefix === "a") {
         var around = vim.prefix === "a";
         vim.prefix = "";
-        var object = textObjectRange(editor.text, editor.cursorPosition, around, ch);
-        if (object)
-            applyOperator(vim, editor, win, object.start,
-                          object.linewise ? Math.max(object.start, object.end - 1)
-                                          : object.end,
-                          object.linewise);
-        else
+        var objectText = editor.text;
+        var object = textObjectRange(objectText,
+                                     visual ? vim.visualPos : editor.cursorPosition,
+                                     around, ch);
+        if (!object) {
             resetPending(vim);
+            return true;
+        }
+        if (visual) {
+            vim.anchor = object.start;
+            vim.visualPos = Math.max(object.start,
+                                     stepBackward(objectText, object.end, 1));
+            if (object.linewise)
+                vim.mode = "visualLine";
+            updateVisualSelection(vim, editor);
+            resetPending(vim);
+            return true;
+        }
+        applyOperator(vim, editor, win, object.start,
+                      object.linewise ? Math.max(object.start, object.end - 1)
+                                      : object.end,
+                      object.linewise);
         return true;
     }
 
@@ -837,10 +940,16 @@ function dispatch(vim, editor, win, ch) {
             }
         } else if (ch === "e" || ch === "E") {
             var backTo = visual ? vim.visualPos : editor.cursorPosition;
-            for (var ge = 0; ge < count; ge++)
-                backTo = prevWordEnd(text, backTo, ch === "E");
+            for (var ge = 0; ge < count; ge++) {
+                var geStep = prevWordEnd(text, backTo, ch === "E");
+                if (geStep === backTo)
+                    break;
+                backTo = geStep;
+            }
             if (vim.op !== "") {
-                applyOperator(vim, editor, win, backTo, editor.cursorPosition, false);
+                // ge is an inclusive motion; take the cursor character too.
+                applyOperator(vim, editor, win, backTo,
+                              stepForward(text, editor.cursorPosition, 1), false);
             } else {
                 moveTo(vim, editor, backTo, false);
                 resetPending(vim);
@@ -922,6 +1031,11 @@ function dispatch(vim, editor, win, ch) {
                     to = lineTop - 1;
                 }
             }
+            // A line motion that cannot move fails the whole operation.
+            if (lineStartAt(opText, to) === lineStartAt(opText, from)) {
+                resetPending(vim);
+                return true;
+            }
             applyOperator(vim, editor, win, from, to, true);
             return true;
         }
@@ -930,6 +1044,10 @@ function dispatch(vim, editor, win, ch) {
     }
 
     if (visual) {
+        if (ch === "i" || ch === "a") {
+            vim.prefix = ch;
+            return true;
+        }
         if (ch === "x") {
             visualOperate(vim, editor, win, "d");
             return true;
@@ -1001,7 +1119,8 @@ function normalCommand(vim, editor, win, ch, count) {
         enterInsert(vim, editor);
         return true;
     case "a":
-        editor.cursorPosition = Math.min(position + 1, lineEndAt(text, position));
+        editor.cursorPosition = Math.min(stepForward(text, position, 1),
+                                         lineEndAt(text, position));
         enterInsert(vim, editor);
         return true;
     case "A":
@@ -1029,12 +1148,14 @@ function normalCommand(vim, editor, win, ch, count) {
     case "x":
         vim.op = "d";
         applyOperator(vim, editor, win, position,
-                      Math.min(position + count, lineEndAt(text, position)), false);
+                      Math.min(stepForward(text, position, count),
+                               lineEndAt(text, position)), false);
         return true;
     case "X":
         vim.op = "d";
         applyOperator(vim, editor, win,
-                      Math.max(lineStartAt(text, position), position - count),
+                      Math.max(lineStartAt(text, position),
+                               stepBackward(text, position, count)),
                       position, false);
         return true;
     case "D":
@@ -1055,7 +1176,8 @@ function normalCommand(vim, editor, win, ch, count) {
     case "s":
         vim.op = "c";
         applyOperator(vim, editor, win, position,
-                      Math.min(position + count, lineEndAt(text, position)), false);
+                      Math.min(stepForward(text, position, count),
+                               lineEndAt(text, position)), false);
         return true;
     case "S":
         vim.op = "c";
@@ -1071,11 +1193,11 @@ function normalCommand(vim, editor, win, ch, count) {
         resetPending(vim);
         return true;
     case "J":
-        joinLines(vim, editor, count);
+        joinLines(vim, editor, win, count);
         resetPending(vim);
         return true;
     case "~":
-        toggleCase(vim, editor, count);
+        toggleCase(vim, editor, win, count);
         resetPending(vim);
         return true;
     case "u":

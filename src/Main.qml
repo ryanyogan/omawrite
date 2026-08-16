@@ -106,13 +106,8 @@ ApplicationWindow {
         property var lastChange: null
 
         function reset() {
+            VimEngine.resetPending(this);
             mode = "normal";
-            pending = "";
-            countText = "";
-            opCountText = "";
-            op = "";
-            prefix = "";
-            awaitingChar = "";
             goalX = -1;
         }
     }
@@ -147,6 +142,10 @@ ApplicationWindow {
 
     function vimClipboardText() {
         return backend.clipboardText();
+    }
+
+    function vimReplace(start, end, replacement) {
+        backend.replaceRange(start, end, replacement);
     }
 
     function runVimCommand(command) {
@@ -664,6 +663,10 @@ ApplicationWindow {
                     opacity: editor.blockCursor ? 0.55 : 1
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
+                onActiveFocusChanged: {
+                    if (activeFocus && win.vimCommandOpen)
+                        win.vimCommandOpen = false;
+                }
 
                 function replaceSelectionWith(replacement) {
                     var start = Math.min(selectionStart, selectionEnd);
@@ -881,6 +884,11 @@ ApplicationWindow {
                 }
 
                 onTextChanged: {
+                    // Edits from outside the vim engine, like the formatting
+                    // shortcuts, invalidate a visual selection's anchors.
+                    if (backend.vimMode
+                            && (vim.mode === "visual" || vim.mode === "visualLine"))
+                        vim.reset();
                     if (win.searchUpdating)
                         return;
                     var contentChanged = backend.editorTextChanged();
